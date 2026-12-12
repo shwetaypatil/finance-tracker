@@ -194,24 +194,22 @@ window.addEventListener("DOMContentLoaded", function() {
     // The form which changes border color
     const formDiv = document.getElementById("transaction-form");
 
-const dateInput = document.getElementById("dateInput");
-if (dateInput && !dateInput.value) {
-    dateInput.value = new Date().toISOString().split("T")[0];
-}
+    const dateInput = document.getElementById("dateInput");
+    if (dateInput && !dateInput.value) {
+        dateInput.value = new Date().toISOString().split("T")[0];
+    }
 
-    if (type === "Income") {
+    if (type === "income") {
         incomeRadio.checked = true;
         expenseRadio.checked = false;
 
-        // Update border style
         formDiv.classList.remove("border-expense-light");
         formDiv.classList.add("border-income-light");
     }
-    else if (type === "Expense") {
+    else if (type === "expense") {
         expenseRadio.checked = true;
         incomeRadio.checked = false;
 
-        // Update border style
         formDiv.classList.remove("border-income-light");
         formDiv.classList.add("border-expense-light");
     }

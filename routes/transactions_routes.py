@@ -1,6 +1,8 @@
 from flask import Blueprint, request, jsonify, session
 from psycopg2.extras import RealDictCursor
 from db import get_db, put_db
+from datetime import date
+from decimal import Decimal, InvalidOperation
 
 transactions_bp = Blueprint("transactions", __name__)
 
@@ -19,6 +21,18 @@ def get_transactions():
     page = request.args.get("page", "1")
     page_size = request.args.get("page_size", "10")
 
+    today = date.today()
+
+    try:
+        month = int(request.args.get("month", today.month))
+        year = int(request.args.get("year", today.year))
+
+        # Validate month and year
+        date(year, month, 1)
+
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid month or year"}), 400
+
     try:
         page = max(1, int(page))
     except (TypeError, ValueError):
@@ -34,16 +48,21 @@ def get_transactions():
 
     cur = conn.cursor(cursor_factory=RealDictCursor)
 
-    base_query = "FROM transactions WHERE user_id = %s"
-    params = [user_id]
+    base_query = """
+        FROM transactions
+        WHERE user_id = %s
+        AND EXTRACT(MONTH FROM date) = %s
+        AND EXTRACT(YEAR FROM date) = %s
+    """
+    params = [user_id, month, year]
 
     if search:
         base_query += " AND (title LIKE %s OR category LIKE %s)"
         params.extend([f"%{search}%", f"%{search}%"])
 
     if t_type:
-        base_query += " AND type = %s"
-        params.append(t_type)
+        base_query += " AND LOWER(type) = %s"
+        params.append(t_type.lower())
 
     if date_from:
         base_query += " AND date >= %s"
@@ -60,7 +79,7 @@ def get_transactions():
     offset = (page - 1) * page_size
     data_query = """
         SELECT id, title, category, amount, type, date
-    """ + base_query + " ORDER BY date DESC LIMIT %s OFFSET %s"
+    """ + base_query + " ORDER BY date DESC, id DESC LIMIT %s OFFSET %s"
     data_params = params + [page_size, offset]
     cur.execute(data_query, data_params)
     rows = cur.fetchall()
@@ -72,9 +91,9 @@ def get_transactions():
             SUM(CASE WHEN LOWER(type)='expense' THEN amount ELSE 0 END) AS expense
         FROM transactions
         WHERE user_id = %s
-          AND EXTRACT(MONTH FROM date) = EXTRACT(MONTH FROM CURRENT_DATE)
-          AND EXTRACT(YEAR FROM date) = EXTRACT(YEAR FROM CURRENT_DATE)
-    """, (user_id,))
+            AND EXTRACT(MONTH FROM date) = %s
+            AND EXTRACT(YEAR FROM date) = %s
+    """, (user_id, month, year))
     summary_row = cur.fetchone() or {}
     income = float(summary_row.get("income") or 0)
     expense = float(summary_row.get("expense") or 0)
@@ -234,3 +253,190 @@ def delete_transaction(id):
     put_db(conn)
 
     return jsonify({"message": "Transaction deleted successfully!"})
+
+# ---------------- BULK DELETE ----------------
+
+@transactions_bp.route(
+    "/api/transactions/bulk-delete",
+    methods=["DELETE"]
+)
+def bulk_delete_transactions():
+
+    if "user_id" not in session:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    user_id = session["user_id"]
+
+    data = request.get_json(silent=True) or {}
+    ids = data.get("ids", [])
+
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or any(type(i) is not int or i <= 0 for i in ids)
+    ):
+        return jsonify({
+            "error": "Invalid transaction IDs"
+        }), 400
+
+    conn = get_db()
+
+    if conn is None:
+        return jsonify({
+            "error": "Database connection failed"
+        }), 500
+
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            DELETE FROM transactions
+            WHERE user_id = %s
+            AND id = ANY(%s)
+        """, (user_id, ids))
+
+        deleted_count = cur.rowcount
+
+        conn.commit()
+
+        return jsonify({
+            "message": f"{deleted_count} transactions deleted successfully"
+        })
+
+    except Exception:
+        conn.rollback()
+
+        return jsonify({
+            "error": "Failed to delete transactions"
+        }), 500
+
+    finally:
+        cur.close()
+        put_db(conn)
+
+# ---------------- BULK UPDATE ----------------
+
+@transactions_bp.route(
+    "/api/transactions/bulk-update",
+    methods=["PUT"]
+)
+def bulk_update_transactions():
+
+    if "user_id" not in session:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    user_id = session["user_id"]
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid request"}), 400
+
+    transactions = data.get("transactions")
+
+    if (
+        not isinstance(transactions, list)
+        or not transactions
+        or len(transactions) > 10
+    ):
+        return jsonify({
+            "error": "Select between 1 and 10 transactions"
+        }), 400
+
+    validated = []
+    seen_ids = set()
+
+    try:
+        for tx in transactions:
+
+            tx_id = tx["id"]
+            title = tx["title"].strip()
+            category = tx["category"].strip()
+            amount = Decimal(str(tx["amount"]))
+            tx_type = tx["type"]
+            tx_date = date.fromisoformat(tx["date"])
+
+            if type(tx_id) is not int or tx_id <= 0:
+                raise ValueError("Invalid transaction ID")
+
+            if tx_id in seen_ids:
+                raise ValueError("Duplicate transaction ID")
+
+            if not title or not category:
+                raise ValueError("Title and category are required")
+
+            if not amount.is_finite() or amount <= 0:
+                raise ValueError("Amount must be greater than zero")
+
+            if tx_type not in ["Income", "Expense"]:
+                raise ValueError("Invalid transaction type")
+
+            seen_ids.add(tx_id)
+
+            validated.append((
+                title,
+                category,
+                amount,
+                tx_type,
+                tx_date,
+                tx_id,
+                user_id
+            ))
+
+    except (KeyError, TypeError, ValueError,
+            AttributeError, InvalidOperation):
+
+        return jsonify({
+            "error": "Invalid transaction details"
+        }), 400
+
+    conn = get_db()
+
+    if conn is None:
+        return jsonify({
+            "error": "Database connection failed"
+        }), 500
+
+    cur = conn.cursor()
+
+    try:
+
+        for tx in validated:
+
+            cur.execute("""
+                UPDATE transactions
+                SET title = %s,
+                    category = %s,
+                    amount = %s,
+                    type = %s,
+                    date = %s
+                WHERE id = %s
+                AND user_id = %s
+            """, tx)
+
+            if cur.rowcount != 1:
+
+                conn.rollback()
+
+                return jsonify({
+                    "error": "One or more transactions were not found"
+                }), 404
+
+        conn.commit()
+
+        return jsonify({
+            "message": f"{len(validated)} transactions updated successfully"
+        })
+
+    except Exception:
+
+        conn.rollback()
+
+        return jsonify({
+            "error": "Failed to update transactions"
+        }), 500
+
+    finally:
+
+        cur.close()
+        put_db(conn)
